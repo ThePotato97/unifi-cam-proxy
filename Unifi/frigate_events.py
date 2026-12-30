@@ -19,7 +19,7 @@ Frigate counts a new position change (`position_changes`), so small movements do
 Parked vehicles (vehicles only): Frigate can lose a parked car before it counts it as stationary and
 find it again with a new id, over and over. So a vehicle that is stationary, or ends without a position
 change, also leaves its box behind as a known place. A `new` vehicle id without a position change whose
-box is nearly that place (PLACE_MIN_OVERLAP) is the same parked vehicle and is not reported; it is
+box is at that place (same_place) is the same parked vehicle and is not reported; it is
 reported as soon as it gets a position change or its box leaves the place. Only the `new` message is
 compared, so a vehicle that drives in from elsewhere stays reported when it stops at a known place. A
 place not sighted for PLACE_FORGET_S is forgotten (docs/frigate.md, "Parked vehicles").
@@ -44,9 +44,12 @@ from Unifi.snapshot_crops import framing_rect
 
 FUNCTION_NAME = "EventSmartDetect"
 UPDATE_INTERVAL_S = 0.4
-# Parked vehicles: two boxes are the same place from this intersection over union on. One parked car's
-# boxes stay above 0.9 from find to find; two cars of one width reach 0.8 only less than 1/9 of it apart.
-PLACE_MIN_OVERLAP = 0.8
+# Parked vehicles: two boxes are the same place when this much of the smaller one is inside the other and
+# their intersection over union isn't tiny. In the dark one parked car's boxes shrink to a part of it
+# (seen: intersection over union 0.3 to 0.65 from find to find, always inside).
+PLACE_MIN_INSIDE = 0.8
+PLACE_MIN_OVERLAP = 0.25
+AWAY_S = 2.0  # a quiet vehicle is off its place this long before it counts as driving off: boxes jump
 PLACE_FORGET_S = 30 * 60  # a car that is still found again after this long costs two events an hour
 PLACES_MAX = 32  # known places per camera; the one sighted longest ago goes first
 PARKED_IDS_MAX = 64  # vehicle ids tied to a place; only reached when `end` messages were lost
@@ -69,6 +72,14 @@ def box_overlap(a: List[float], b: List[float]) -> float:
         return 0.0
     inter = w * h
     return inter / ((a[2] - a[0]) * (a[3] - a[1]) + (b[2] - b[0]) * (b[3] - b[1]) - inter)
+
+
+def same_place(a: List[float], b: List[float]) -> bool:
+    iou = box_overlap(a, b)
+    if iou < PLACE_MIN_OVERLAP:
+        return False
+    areas = [(r[2] - r[0]) * (r[3] - r[1]) for r in (a, b)]
+    return iou * sum(areas) / (1 + iou) >= PLACE_MIN_INSIDE * min(areas)
 
 
 def zone_ids(current_zones: List[str]) -> List[int]:
@@ -194,8 +205,8 @@ class FrigateDetectionTranslator:
     def _place(self, box: List[float], now: float) -> Optional[Dict[str, Any]]:
         """The known place this box is at, if any (the closest one)."""
         self.places = [p for p in self.places if now - p["seen"] < PLACE_FORGET_S]
-        best = max(self.places, key=lambda p: box_overlap(box, p["box"]), default=None)
-        return best if best is not None and box_overlap(box, best["box"]) >= PLACE_MIN_OVERLAP else None
+        return max((p for p in self.places if same_place(box, p["box"])),
+                   key=lambda p: box_overlap(box, p["box"]), default=None)
 
     def _remember(self, box: List[float], now: float) -> List[float]:
         """A still vehicle was sighted here. Returns the place's box, which stays as first seen, so a
@@ -226,17 +237,29 @@ class FrigateDetectionTranslator:
             return []
         with self._lock:
             out: List[Dict[str, Any]] = []
-            if kind == "end" and self._drove_off(fid, after):
+            anchor = self.anchors.get(fid)
+            if kind == "end" and anchor and anchor["hold"] and self._off_place(fid, after):
+                anchor["away"] = float("-inf")  # no later message will confirm it
                 out = self._apply("update", fid, after)  # it only shows in the last message: still report it
             return out + self._apply(kind, fid, after)
 
-    def _drove_off(self, fid: str, after: Dict[str, Any]) -> bool:
-        """A vehicle kept quiet by its place that is no longer there."""
+    def _off_place(self, fid: str, after: Dict[str, Any]) -> bool:
+        """A quiet object that is no longer where it stopped, by this message. A vehicle whose box is at
+        any known place isn't: Frigate's box can jump from one parked car to the next."""
+        moved = int(after.get("position_changes") or 0) > self.parked[fid]
         anchor, box = self.anchors.get(fid), after.get("box")
-        if not (anchor and anchor["hold"] and fid in self.parked):
+        if not anchor or not box:
+            return moved
+        return (moved or anchor["hold"]) and self._place(box, self._now()) is None
+
+    def _drove_off(self, fid: str, after: Dict[str, Any]) -> bool:
+        """Off its place, and for a vehicle for AWAY_S."""
+        anchor = self.anchors.get(fid)
+        if not self._off_place(fid, after):
+            if anchor:
+                anchor.pop("away", None)
             return False
-        return (int(after.get("position_changes") or 0) > self.parked[fid]
-                or bool(box) and box_overlap(box, anchor["box"]) < PLACE_MIN_OVERLAP)
+        return not anchor or self._now() - anchor.setdefault("away", self._now()) >= AWAY_S
 
     def _apply(self, kind: str, fid: str, after: Dict[str, Any]) -> List[Dict[str, Any]]:
         """One Frigate message into the state (lock held)."""
@@ -265,15 +288,14 @@ class FrigateDetectionTranslator:
                 self._anchor(fid, self._remember(box, now), hold)
         elif fid in self.parked:
             anchor = self.anchors.get(fid)
-            if moves <= self.parked[fid] and not self._drove_off(fid, after):
-                if anchor:
+            if not self._drove_off(fid, after):
+                if anchor and "away" not in anchor:
                     self._remember(anchor["box"], now)
                 return out  # still where it stopped
             self.parked.pop(fid)
             if anchor:  # it drives off: its place is free
                 self.anchors.pop(fid)
-                self.places = [p for p in self.places
-                               if box_overlap(p["box"], anchor["box"]) < PLACE_MIN_OVERLAP]
+                self.places = [p for p in self.places if p["box"] != anchor["box"]]
         if kind == "end" or fid in self.parked or not self._reportable(after):
             st = self.objects.pop(fid, None)
             if st is not None:

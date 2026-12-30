@@ -1,7 +1,7 @@
 """A parked vehicle that Frigate keeps losing and finding under new ids gives no new Protect events."""
 import pytest
 
-from Unifi.frigate_events import (PARKED_IDS_MAX, PLACE_FORGET_S, PLACES_MAX, FrigateDetectionTranslator,
+from Unifi.frigate_events import (AWAY_S, PARKED_IDS_MAX, PLACE_FORGET_S, PLACES_MAX, FrigateDetectionTranslator,
                                   box_overlap)
 
 CAR = (257, 342, 1279, 715)        # the parked car close to the camera
@@ -73,19 +73,49 @@ def test_the_seen_sequence_gives_one_protect_event(tr, now):
     assert tr.anchors.keys() == {"steady"} and tr.parked.keys() == {"steady"}
 
 
-@pytest.mark.parametrize("moves, box", [(1, CAR), (0, (480, 340, 1279, 715))],
-                         ids=["position change", "box leaves the place"])
-def test_quiet_car_driving_away_is_reported_at_once(tr, moves, box):
+@pytest.mark.parametrize("moves", [0, 1])
+def test_quiet_car_driving_away_is_reported_once_it_stays_away(tr, now, moves):
     park(tr)
     assert edges(tr, msg("new", "b"), msg("update", "b")) == []
-    assert edges(tr, msg("update", "b", box, moves=moves)) == ["enter"]
+    assert edges(tr, msg("update", "b", ELSEWHERE, moves=moves)) == []
+    now.t += AWAY_S
+    assert edges(tr, msg("update", "b", ELSEWHERE, moves=moves)) == ["enter"]
     assert tr.places == []
     assert edges(tr, msg("end", "b", ELSEWHERE, moves=1)) == ["leave"]
     # The place is free: a vehicle found there now is a new one.
     assert edges(tr, msg("new", "c")) == ["enter"]
 
 
-@pytest.mark.parametrize("moves, box", [(1, CAR), (0, ELSEWHERE)], ids=["position change", "box leaves the place"])
+def test_box_that_jumps_and_comes_back_is_not_driving_off(tr, now):
+    park(tr)
+    edges(tr, msg("new", "b"))
+    for _ in range(3):
+        assert edges(tr, msg("update", "b", ELSEWHERE, moves=1)) == []
+        now.t += AWAY_S
+        assert edges(tr, msg("update", "b", moves=1)) == []
+    assert edges(tr, msg("end", "b", moves=1), msg("new", "c")) == []
+
+
+# Two parked cars in infrared, seen live at 640x480: boxes shrink, and gi0hrg jumps from one to the other.
+DARK = [
+    ("new", "gi0hrg", 0, (196, 242, 344, 334)), ("new", "1m8ho7", 0, (148, 242, 223, 295)),
+    ("update", "gi0hrg", 0, (203, 243, 339, 334)), ("update", "gi0hrg", 1, (202, 249, 307, 330)),
+    ("end", "1m8ho7", 0, (151, 244, 189, 275)), ("update", "gi0hrg", 1, (148, 243, 188, 279)),
+    ("new", "p6jv7d", 0, (202, 247, 305, 336)), ("end", "gi0hrg", 1, (149, 243, 189, 280)),
+    ("end", "p6jv7d", 0, (204, 249, 307, 336)),
+]
+
+
+def test_known_cars_in_the_dark_stay_quiet_when_a_box_jumps_between_them(tr, now):
+    park(tr, "left", (148, 242, 223, 295))
+    park(tr, "right", (196, 242, 344, 334))
+    for kind, fid, moves, box in DARK:
+        now.t += 3
+        assert edges(tr, msg(kind, fid, box, moves=moves)) == []
+    assert len(tr.places) == 2
+
+
+@pytest.mark.parametrize("moves, box", [(1, ELSEWHERE), (0, ELSEWHERE)], ids=["position change", "box only"])
 def test_driving_away_that_only_shows_in_the_end_message_is_reported(tr, moves, box):
     park(tr)
     assert edges(tr, msg("new", "b")) == []
@@ -93,14 +123,18 @@ def test_driving_away_that_only_shows_in_the_end_message_is_reported(tr, moves, 
     assert tr.anchors == {} and tr.parked == {}
 
 
-def test_quiet_car_that_became_stationary_is_reported_when_it_leaves(tr):
+def test_quiet_car_that_became_stationary_is_reported_when_it_leaves(tr, now):
     park(tr)
     assert edges(tr, msg("new", "b"), msg("update", "b", stationary=True)) == []
-    assert edges(tr, msg("update", "b", (600, 340, 1279, 715))) == ["enter"]
+    assert edges(tr, msg("update", "b", ELSEWHERE)) == []
+    now.t += AWAY_S
+    assert edges(tr, msg("update", "b", ELSEWHERE)) == ["enter"]
 
 
-def test_stationary_car_driving_away_frees_its_place(tr):
+def test_stationary_car_driving_away_frees_its_place(tr, now):
     assert edges(tr, msg("new", "a", moves=1), msg("update", "a", moves=1, stationary=True)) == ["enter", "leave"]
+    assert edges(tr, msg("update", "a", ELSEWHERE, moves=2)) == []
+    now.t += AWAY_S
     assert edges(tr, msg("update", "a", ELSEWHERE, moves=2)) == ["enter"]
     assert tr.places == []
 
@@ -141,13 +175,15 @@ def test_new_id_that_already_moved_is_reported_at_a_known_place(tr):
     assert edges(tr, msg("new", "b", moves=1)) == ["enter"]
 
 
-def test_two_parked_cars_with_overlapping_boxes(tr):
+def test_two_parked_cars_with_overlapping_boxes(tr, now):
     assert box_overlap(CAR, OTHER) == pytest.approx(0.28, abs=0.01)
     assert park(tr, "one", CAR) == ["enter", "leave"]
     assert park(tr, "two", OTHER) == ["enter", "leave"]  # not taken for the first one
     assert len(tr.places) == 2
     assert edges(tr, msg("new", "one-again", CAR), msg("new", "two-again", OTHER)) == []
     # One drives off; the other one's place stays.
+    assert edges(tr, msg("update", "two-again", ELSEWHERE, moves=1)) == []
+    now.t += AWAY_S
     assert edges(tr, msg("update", "two-again", ELSEWHERE, moves=1)) == ["enter"]
     assert [p["box"] for p in tr.places] == [list(CAR)]
     assert edges(tr, msg("end", "one-again", CAR)) == []
@@ -180,18 +216,21 @@ def test_place_is_forgotten_after_its_time_and_each_sighting_keeps_it(tr, now):
 
 
 def test_place_that_overlaps_only_partly_is_another_vehicle(tr):
-    park(tr)
-    beside = (600, 342, 1279, 715)
-    assert 0.5 < box_overlap(CAR, beside) < 0.8
-    assert edges(tr, msg("new", "b", beside)) == ["enter"]
+    park(tr, box=(400, 300, 700, 500))
+    assert edges(tr, msg("new", "b", (500, 300, 800, 500))) == ["enter"]
+
+
+def test_much_larger_vehicle_over_a_place_is_another_vehicle(tr):
+    park(tr, box=(400, 300, 500, 400))
+    assert edges(tr, msg("new", "truck", (300, 200, 600, 450), "truck")) == ["enter"]
 
 
 def test_creeping_car_does_not_drag_its_place_along(tr):
     park(tr)
-    sent, left = [], 257
-    for i in range(6):  # each find 40 px further, each one close to the one before
-        left += 40
-        sent += edges(tr, msg("new", f"c{i}", (left, 342, 1279, 715)), msg("end", f"c{i}", (left, 342, 1279, 715)))
+    sent = []
+    for i in range(1, 7):  # each find 40 px further, each one close to the one before
+        box = (257 - 40 * i, 342, 1279 - 40 * i, 715)
+        sent += edges(tr, msg("new", f"c{i}", box), msg("end", f"c{i}", box))
     assert "enter" in sent
 
 

@@ -102,18 +102,22 @@ only: people and animals are reported as before.
 |---|---|
 | A vehicle is stationary, or ends with `position_changes` 0 (after a stationary spell: with no new one) | its box becomes a known place |
 | A `new` vehicle id with `position_changes` 0 whose box is at a known place | the same parked vehicle: no Protect event |
-| That id gets a position change, or its box leaves the place | reported at once; the place is forgotten. Also when only its `end` message shows it |
+| That id's box is at no known place for 2 s | it drives off: reported, and its place is forgotten. Also when only its `end` message shows it |
+| Its box jumps and comes back, or jumps to another known place | still parked: no Protect event |
 | A vehicle first seen elsewhere drives to a known place | reported as usual: only the `new` message is compared |
 | A place is not sighted for 30 minutes | forgotten |
 
-- **Same place:** the boxes' intersection over union is 0.8 or more. The boxes of the parked car above
-  stayed over 0.9 from find to find; a second car parked behind it overlapped it by about 0.3. Two cars of one
-  width reach 0.8 only when less than a ninth of that width apart.
+- **Same place:** 0.8 or more of the smaller box is inside the other one, and their intersection over
+  union is 0.25 or more. In infrared, one parked car's boxes were seen to shrink to part of the car from
+  find to find (intersection over union 0.3 to 0.65), always inside the first one. So a still vehicle first
+  found with its box inside a parked one's is taken for it until it moves away.
+- **2 s:** also seen in infrared, one id's box jumping from one parked car to the next and counting as a
+  position change.
 - **30 minutes:** the finds above were seconds apart, but a lost car may only be found again when
   something moves near it. Forgetting after 30 minutes limits such a car to two events an hour. Longer
   would keep the places of cars that left unnoticed for longer.
 - The place keeps the box it was first made with, so a slowly creeping car can't drag it along.
-- An id Frigate itself marked stationary stays quiet until a position change, as before; a changed box
+- An id Frigate itself marked stationary stays quiet until a position change takes it off its place; a changed box
   alone doesn't end that (something passing in front can change it).
 - At most 32 places per camera, in memory only: after a restart of the container (or a change of the
   detect size) a parked car gives one event again.
