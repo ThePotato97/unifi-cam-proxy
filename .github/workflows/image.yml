@@ -17,6 +17,9 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      # The NVIDIA base image is about 5 GB compressed.
+      - name: Free disk space
+        run: sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
       - uses: docker/setup-buildx-action@v4
       - uses: docker/login-action@v4
         with:
@@ -32,6 +35,7 @@ jobs:
         with:
           context: .
           file: docker/bridge/Dockerfile
+          build-args: FRIGATE_IMAGE=ghcr.io/blakeblackshear/frigate:stable-tensorrt
           push: true
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
