@@ -15,4 +15,4 @@ Pillow
 uvicorn
 aioesphomeapi==46.29.1
 onnxruntime
-tokenizers
+tokenizers<1  # 1.0 removed enable_padding, which package_check.py calls
